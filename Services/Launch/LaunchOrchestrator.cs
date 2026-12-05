@@ -136,9 +136,6 @@ public sealed class LaunchOrchestrator(SettingsService settings, DirectorySettin
         bool wantAutoLogin = s.AutoLoginEnabled && !string.IsNullOrEmpty(s.Account);
         string? helperDllPath = wantAutoLogin ? AutoLoginPipeServer.ResolveHelperDllPath() : null;
 
-        List<string> injectList = helperDllPath is not null
-            ? [.. userInjectList, helperDllPath]
-            : userInjectList;
         Report($"Prepared {userInjectList.Count} DLL(s) for injection.");
 
         AutoLoginPipeServer? pipeServer = null;
@@ -147,10 +144,17 @@ public sealed class LaunchOrchestrator(SettingsService settings, DirectorySettin
         {
             result = await Task.Run(() => _injector.Launch(
                 wowExe,
-                injectList,
+                userInjectList,
                 helperDllPath is not null
                     ? pid => pipeServer = AutoLoginPipeServer.StartListening(pid)
-                    : null), ct);
+                    : null,
+                helperDllPath), ct);
+        }
+        catch (TimeoutException ex)
+        {
+            pipeServer?.Dispose();
+            _log.Error($"Launch/injection timed out: {ex.Message}");
+            return new PlayResult(false, null);
         }
         catch (Exception ex)
         {
@@ -176,7 +180,14 @@ public sealed class LaunchOrchestrator(SettingsService settings, DirectorySettin
             {
                 using (pipeServer)
                 {
-                    inProcessActive = await pipeServer.HandshakeAsync(s.Account, password, s.RememberAccountNameInGame, ct: ct);
+                    inProcessActive = await pipeServer.HandshakeAsync(
+                        s.Account,
+                        password,
+                        s.RememberAccountNameInGame,
+                        s.AutoEnterWorldEnabled,
+                        s.AutoEnterCharacterName,
+                        s.AutoEnterRealmName,
+                        ct: ct);
                 }
             }
 

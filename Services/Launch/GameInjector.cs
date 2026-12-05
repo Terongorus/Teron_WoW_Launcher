@@ -24,17 +24,23 @@ public sealed record LaunchResult(int ProcessId);
 /// </summary>
 public sealed class GameInjector
 {
+    private const uint LoadLibraryTimeoutMs = 30_000;
+    private const uint WaitTimeout = 0x00000102;
+
     private readonly Logger _log = Logger.Instance;
 
     /// <summary>
     /// Launch <paramref name="wowExePath"/> and inject each path in <paramref name="dllPaths"/>
     /// (already resolved to absolute, existing files, in load order). Throws on any failure,
     /// terminating the suspended process so a half-patched game never runs.
+    /// An optional <paramref name="optionalHelperDllPath"/> (e.g. TeronAutoLogin.dll) will fall back
+    /// gracefully if LoadLibraryW returns NULL, rather than aborting the entire game launch.
     /// </summary>
     public LaunchResult Launch(
         string wowExePath,
         IReadOnlyList<string> dllPaths,
-        Action<int>? onProcessCreated = null)
+        Action<int>? onProcessCreated = null,
+        string? optionalHelperDllPath = null)
     {
         if (!File.Exists(wowExePath))
         {
@@ -83,7 +89,7 @@ public sealed class GameInjector
                 "This can happen if compatibility mode is enabled on the WoW executable.");
         }
 
-        _log.Info($"Game process created (PID {pi.dwProcessId}); injecting {dllPaths.Count} DLL(s)...");
+        _log.Info($"Game process created (PID {pi.dwProcessId}); injecting {dllPaths.Count + (optionalHelperDllPath is not null ? 1 : 0)} DLL(s)...");
 
         try
         {
@@ -91,6 +97,19 @@ public sealed class GameInjector
             foreach (string dll in dllPaths)
             {
                 RemoteLoadLibrary(pi.hProcess, pLoadLibraryW, dll);
+            }
+
+            if (optionalHelperDllPath is not null)
+            {
+                try
+                {
+                    RemoteLoadLibrary(pi.hProcess, pLoadLibraryW, optionalHelperDllPath);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    // LoadLibraryW returned NULL cleanly (loader lock was released); fall back to SendInput.
+                    _log.Warn($"Optional helper DLL failed to load ({ex.Message}); continuing without it.");
+                }
             }
         }
         catch
@@ -140,10 +159,17 @@ public sealed class GameInjector
 
             try
             {
-                uint wait = Kernel32.WaitForSingleObject(hThread, 10000);
+                uint wait = Kernel32.WaitForSingleObject(hThread, LoadLibraryTimeoutMs);
+                if (wait == WaitTimeout)
+                {
+                    throw new TimeoutException(
+                        $"Timed out after {LoadLibraryTimeoutMs / 1000}s waiting for LoadLibraryW to load '{Path.GetFileName(dllPath)}' " +
+                        "(often caused by a cold antivirus scan or a DLL loader-lock stall).");
+                }
                 if (wait != Kernel32.WAIT_OBJECT_0)
                 {
-                    throw new TimeoutException($"Timed out waiting for LoadLibraryW to load {dllPath}.");
+                    throw new Win32Exception(Marshal.GetLastWin32Error(),
+                        $"WaitForSingleObject failed (0x{wait:X8}) while loading {dllPath}.");
                 }
 
                 // On x86, the thread exit code holds the low 32 bits of LoadLibraryW's HMODULE:

@@ -610,6 +610,13 @@
                 <TextBlock Style="{StaticResource MicroText}" Margin="0" TextWrapping="Wrap"
                            Text="Determines the download URL and which executable tweaks are offered. Manage the list itself under Settings → Client Identifiers."/>
 
+                <CheckBox x:Name="AutoEnterWorldCheck" Content="Auto-enter world with character" Margin="0,16,0,6"/>
+                <ComboBox x:Name="AutoEnterCharacterCombo" Height="36" Margin="0,0,0,4" HorizontalAlignment="Stretch"
+                          IsEnabled="{Binding IsChecked, ElementName=AutoEnterWorldCheck}"
+                          SelectionChanged="OnAutoEnterCharacterSelected"/>
+                <TextBlock Style="{StaticResource MicroText}" Margin="0" TextWrapping="Wrap"
+                           Text="Automatically selects the chosen character and enters the world when auto-login reaches Character Select."/>
+
                 <TextBlock Style="{StaticResource Heading3Text}" Text="Login delay (ms)" Margin="0,16,0,6"/>
                 <TextBox x:Name="DelayBox" Height="36" Width="130" HorizontalAlignment="Left" Margin="0,0,0,4"/>
                 <TextBlock Style="{StaticResource MicroText}" Margin="0" TextWrapping="Wrap"

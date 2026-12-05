@@ -1,6 +1,20 @@
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace TeronWoWLauncher.Models;
+
+/// <summary>One character folder indexed from &lt;wowDir&gt;\WTF\Account\&lt;Account&gt;\&lt;Realm&gt;\&lt;Character&gt;.</summary>
+public sealed class IndexedCharacter
+{
+    public string AccountName { get; set; } = string.Empty;
+    public string RealmName { get; set; } = string.Empty;
+    public string CharacterName { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string DisplayName => string.IsNullOrWhiteSpace(RealmName)
+        ? CharacterName
+        : $"{CharacterName} - {RealmName}";
+}
 
 /// <summary>
 /// Everything the launcher tracks that's actually specific to one WoW installation, persisted to
@@ -39,6 +53,18 @@ public sealed class DirectorySettings
     public bool SavePassword { get; set; } = true;
 
     public bool AutoLoginEnabled { get; set; }
+
+    public bool AutoEnterWorldEnabled { get; set; }
+
+    public string? AutoEnterCharacterName { get; set; }
+
+    public string? AutoEnterRealmName { get; set; }
+
+    /// <summary>Cached list of characters indexed from WTF\Account for this WoW directory.</summary>
+    public List<IndexedCharacter> IndexedCharacters { get; set; } = [];
+
+    /// <summary>Lightweight directory-tree fingerprint used to skip re-indexing WTF\Account when unchanged.</summary>
+    public string? CharacterIndexStamp { get; set; }
 
     /// <summary>Delay (ms) after the game window appears before typing credentials.</summary>
     public int LoginDelayMs { get; set; } = 4000;

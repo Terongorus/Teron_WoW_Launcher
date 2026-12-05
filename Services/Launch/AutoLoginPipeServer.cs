@@ -51,6 +51,9 @@ public sealed class AutoLoginPipeServer : IDisposable
         string account,
         string password,
         bool rememberAccountName,
+        bool autoEnterWorld = false,
+        string? characterName = null,
+        string? realmName = null,
         int timeoutMs = 5000,
         CancellationToken ct = default)
     {
@@ -64,6 +67,12 @@ public sealed class AutoLoginPipeServer : IDisposable
             byte[] acctBytes = Encoding.UTF8.GetBytes(account);
             byte[] passBytes = Encoding.UTF8.GetBytes(password);
             byte[] rememberFlag = [rememberAccountName ? (byte)1 : (byte)0];
+            bool sendChar = autoEnterWorld && !string.IsNullOrWhiteSpace(characterName);
+            byte[] autoEnterFlag = [sendChar ? (byte)1 : (byte)0];
+            byte[] charBytes = sendChar ? Encoding.UTF8.GetBytes(characterName!.Trim()) : [];
+            byte[] realmBytes = sendChar && !string.IsNullOrWhiteSpace(realmName)
+                ? Encoding.UTF8.GetBytes(realmName.Trim())
+                : [];
 
             await WriteInt32Async(acctBytes.Length, timeoutCts.Token).ConfigureAwait(false);
             await _pipe.WriteAsync(acctBytes, timeoutCts.Token).ConfigureAwait(false);
@@ -73,6 +82,17 @@ public sealed class AutoLoginPipeServer : IDisposable
                 await _pipe.WriteAsync(passBytes, timeoutCts.Token).ConfigureAwait(false);
             }
             await _pipe.WriteAsync(rememberFlag, timeoutCts.Token).ConfigureAwait(false);
+            await _pipe.WriteAsync(autoEnterFlag, timeoutCts.Token).ConfigureAwait(false);
+            await WriteInt32Async(charBytes.Length, timeoutCts.Token).ConfigureAwait(false);
+            if (charBytes.Length > 0)
+            {
+                await _pipe.WriteAsync(charBytes, timeoutCts.Token).ConfigureAwait(false);
+            }
+            await WriteInt32Async(realmBytes.Length, timeoutCts.Token).ConfigureAwait(false);
+            if (realmBytes.Length > 0)
+            {
+                await _pipe.WriteAsync(realmBytes, timeoutCts.Token).ConfigureAwait(false);
+            }
             await _pipe.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
 
             using var reader = new StreamReader(_pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);

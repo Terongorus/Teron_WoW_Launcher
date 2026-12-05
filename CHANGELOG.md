@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow major.minor.hotfix (e.g. 1.2.3).
 
+## [2.4.0-beta.1] - 2026-12-05
+
+### Added
+
+- **Duplicate Profile**: added a Copy button next to each profile in the Home tab's Profiles list, creating a duplicate with `" - Copy"` / `" - Copy (#)"` naming (stripping any existing copy suffix first) and switching to the new profile automatically.
+- **Multi-profile shared directories**: decoupled profile identity from `WowDirectory` (with automatic one-time migration from `ManagedDirectories`) so multiple profiles can share the same WoW installation folder with separate accounts, realmlists, auto-enter characters, and tweak selections.
+- **Auto-login character selection**: added **Auto-enter world with character** and a character dropdown under Profile settings → Advanced, backed by low-resource `WTF\Account` character indexing (`CharacterIndexService`, checking directory stamps and watching `WTF\Account` for changes).
+  - When enabled alongside Auto-Login, `TeronAutoLogin.dll` switches to the character's realm via `RealmList` if needed, selects the character on Character Select, and enters the world automatically once per login/disconnect cycle.
+
+### Changed
+
+- **DLL injection resilience**: increased `LoadLibraryW` wait timeout from 10s to 30s to tolerate cold antivirus scans on newly built DLLs, and made `TeronAutoLogin.dll` an optional helper so a `LoadLibraryW` `NULL` return falls back to `SendInput` auto-login instead of aborting the game launch.
+
 ## [2.3.0] - 2026-11-24
 
 ### Added

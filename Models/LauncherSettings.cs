@@ -38,6 +38,18 @@ public sealed class LauncherSettings
     /// </summary>
     public List<string> ManagedDirectories { get; set; } = [];
 
+    /// <summary>
+    /// User-configured launcher profiles (each has its own Id, Name, WowDirectory, credentials,
+    /// realmlist, and tweak selections). Multiple profiles may point to the same WowDirectory.
+    /// </summary>
+    public List<LauncherProfile> Profiles { get; set; } = [];
+
+    /// <summary>Id of the currently selected profile in <see cref="Profiles"/>.</summary>
+    public string? ActiveProfileId { get; set; }
+
+    /// <summary>True once legacy ManagedDirectories entries have been migrated into <see cref="Profiles"/>.</summary>
+    public bool ProfilesMigrated { get; set; }
+
     /// <summary>Launcher version last shown via the "what's new" popup. Null on first run — no
     /// popup then, since there's nothing to compare against.</summary>
     public string? LastSeenVersion { get; set; }

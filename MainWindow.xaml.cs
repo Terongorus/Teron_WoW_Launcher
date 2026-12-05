@@ -58,14 +58,15 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<InstalledAddon> _addonItems = [];
     private readonly ObservableCollection<LogEntry> _logItems = [];
     private readonly ObservableCollection<string> _realmlistHistoryItems = [];
-    private readonly ObservableCollection<string> _managedDirectoryItems = [];
 
     private readonly DispatcherTimer _patchApplyTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
     private readonly DispatcherTimer _settingsSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(700) };
     private readonly DispatcherTimer _realmStatusTimer = new() { Interval = TimeSpan.FromSeconds(60) };
     private readonly DispatcherTimer _gameRunningTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly DispatcherTimer _addonFolderWatchTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    private readonly DispatcherTimer _wtfFolderWatchTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private FileSystemWatcher? _addonFolderWatcher;
+    private FileSystemWatcher? _wtfFolderWatcher;
     private int _realmStatusCheckInFlight;
     private bool _loading;
     private bool _applyingPatches;
@@ -141,24 +142,36 @@ public partial class MainWindow : Window
         MainProgressBar.Loaded += OnMainProgressBarLoaded;
 
         _settings.Load();
+        MigrateManagedDirectoriesToProfilesIfNeeded();
 
         // The configured directory may have been deleted/moved since the last run - fall back to the
-        // most-recently-used OTHER managed directory that still exists, rather than leaving the UI
-        // pointed at a dead path with no clear next step. Visible (a toast once the window is up), not
-        // silent - a directory switching under the user without them noticing is exactly the kind of
-        // surprise that caused real problems earlier this project.
-        string? deadWowDir = _settings.Current.WowDirectory;
-        string? fallbackWowDir = TryResolveFallbackDirectory();
-        if (fallbackWowDir is not null)
+        // most-recently-used OTHER profile whose directory still exists, rather than leaving the UI
+        // pointed at a dead path with no clear next step.
+        LauncherProfile? activeProfile = ActiveProfile();
+        string? deadWowDir = activeProfile?.WowDirectory;
+        LauncherProfile? fallbackProfile = TryResolveFallbackProfile();
+        string? fallbackWowDir = fallbackProfile?.WowDirectory;
+        if (fallbackProfile is not null)
         {
-            _settings.Current.WowDirectory = fallbackWowDir;
+            _settings.Current.ActiveProfileId = fallbackProfile.Id;
+            _settings.Current.WowDirectory = fallbackProfile.WowDirectory;
             _settings.Save();
+            activeProfile = fallbackProfile;
+        }
+        else if (activeProfile is not null && !string.IsNullOrWhiteSpace(activeProfile.WowDirectory))
+        {
+            _settings.Current.WowDirectory = activeProfile.WowDirectory;
         }
 
-        _dirSettings.Load(_settings.ResolveWowDirectory());
-        _mpqMetadata.Load(_settings.ResolveWowDirectory());
-        _dllMetadata.Load(_settings.ResolveWowDirectory());
-        RecordManagedDirectory(_settings.ResolveWowDirectory());
+        string initialDir = _settings.ResolveWowDirectory();
+        _dirSettings.Load(initialDir);
+        if (CharacterIndexService.RefreshIfChanged(initialDir, _dirSettings.Current) && !string.IsNullOrEmpty(initialDir))
+        {
+            _dirSettings.Save(initialDir);
+        }
+        activeProfile?.ApplyToDirectorySettings(_dirSettings.Current);
+        _mpqMetadata.Load(initialDir);
+        _dllMetadata.Load(initialDir);
         RestoreWindowPlacement();
         _orchestrator = new LaunchOrchestrator(_settings, _dirSettings);
         _log.MessageLogged += OnMessageLogged;
@@ -168,6 +181,7 @@ public partial class MainWindow : Window
         _realmStatusTimer.Start();
         _gameRunningTimer.Tick += OnGameRunningTick;
         _gameRunningTimer.Start();
+        _wtfFolderWatchTimer.Tick += OnWtfFolderWatchTimerTick;
         OnGameRunningTick(null, EventArgs.Empty); // reflect an already-running game immediately, don't wait for the first tick
 
         DllList.ItemsSource = _dllItems;
@@ -180,7 +194,16 @@ public partial class MainWindow : Window
         // (bad numbers/URLs keep the last good value) before anything is persisted.
         AutoLoginCheck.Checked += (_, _) => ScheduleSettingsSave();
         AutoLoginCheck.Unchecked += (_, _) => ScheduleSettingsSave();
-        AccountBox.TextChanged += (_, _) => ScheduleSettingsSave();
+        AutoEnterWorldCheck.Checked += (_, _) => ScheduleSettingsSave();
+        AutoEnterWorldCheck.Unchecked += (_, _) => ScheduleSettingsSave();
+        AccountBox.TextChanged += (_, _) =>
+        {
+            ScheduleSettingsSave();
+            if (!_loading)
+            {
+                RefreshAutoEnterCharacterCombo();
+            }
+        };
         PasswordBoxInput.PasswordChanged += (_, _) => ScheduleSettingsSave();
         RememberAccountNameCheck.Checked += (_, _) => ScheduleSettingsSave();
         RememberAccountNameCheck.Unchecked += (_, _) => ScheduleSettingsSave();
@@ -412,6 +435,8 @@ public partial class MainWindow : Window
 
         _addonFolderWatchTimer.Stop();
         _addonFolderWatcher?.Dispose();
+        _wtfFolderWatchTimer.Stop();
+        _wtfFolderWatcher?.Dispose();
     }
 
     // ---------------- Home tab: How to use (README/CHANGELOG from GitHub, rendered as Markdown) ----------------
@@ -2438,32 +2463,62 @@ public partial class MainWindow : Window
     private void LoadGlobalSettingsIntoUi()
     {
         LauncherSettings s = _settings.Current;
-        GameFolderBox.Text = s.WowDirectory ?? string.Empty;
+        GameFolderBox.Text = ActiveProfile()?.WowDirectory ?? s.WowDirectory ?? string.Empty;
         MinimizeOnLaunchCheck.IsChecked = s.MinimizeOnLaunch;
         FocusOnGameCloseCheck.IsChecked = s.FocusOnGameClose;
         IgnoreUpdatesCheck.IsChecked = s.IgnoreUpdates;
         RefreshRealmlistHistoryItems();
         SeedDefaultProfileIfNeeded();
-        RefreshManagedDirectoryItems();
+        BuildProfileList();
 
         SeedDefaultClientProfilesIfNeeded();
         BuildClientProfileList();
         RefreshClientIdentifierCombo();
 
         UpdateGameFolderHint();
+        StartWtfFolderWatcher(CurrentWowDir());
     }
 
-    /// <summary>
-    /// One-time, at startup: if no profile (tracked directory) exists yet, seed one instead of
-    /// leaving the Home tab's Profile list empty until the user notices and clicks Add Profile
-    /// themselves. Prefers whatever the pre-Profiles global WowDirectory already pointed at, if it
-    /// still exists on disk - that's real prior configuration (an upgrade from before this feature
-    /// existed), not something to discard - and only falls back to the launcher's own folder (the
-    /// same default OnAddProfile uses) for a genuinely fresh install with no prior state at all.
-    /// </summary>
+    private LauncherProfile? ActiveProfile()
+        => _settings.Current.Profiles.FirstOrDefault(p => p.Id == _settings.Current.ActiveProfileId)
+           ?? _settings.Current.Profiles.FirstOrDefault();
+
+    private void MigrateManagedDirectoriesToProfilesIfNeeded()
+    {
+        LauncherSettings s = _settings.Current;
+        if (s.ProfilesMigrated || s.Profiles.Count > 0)
+        {
+            return;
+        }
+
+        foreach (string dir in s.ManagedDirectories)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            {
+                continue;
+            }
+
+            DirectorySettings ds = new DirectorySettingsService().Load(dir);
+            s.Profiles.Add(LauncherProfile.FromDirectorySettings(dir, ds));
+        }
+
+        if (s.Profiles.Count == 0 && !string.IsNullOrWhiteSpace(s.WowDirectory) && Directory.Exists(s.WowDirectory))
+        {
+            DirectorySettings ds = new DirectorySettingsService().Load(s.WowDirectory);
+            s.Profiles.Add(LauncherProfile.FromDirectorySettings(s.WowDirectory, ds));
+        }
+
+        LauncherProfile? match = !string.IsNullOrWhiteSpace(s.WowDirectory)
+            ? s.Profiles.FirstOrDefault(p => string.Equals(p.WowDirectory, s.WowDirectory, StringComparison.OrdinalIgnoreCase))
+            : null;
+        s.ActiveProfileId = (match ?? s.Profiles.FirstOrDefault())?.Id;
+        s.ProfilesMigrated = true;
+        _settings.Save();
+    }
+
     private void SeedDefaultProfileIfNeeded()
     {
-        if (_settings.Current.ManagedDirectories.Count > 0)
+        if (_settings.Current.Profiles.Count > 0)
         {
             return;
         }
@@ -2473,19 +2528,17 @@ public partial class MainWindow : Window
             ? existing
             : AppContext.BaseDirectory.TrimEnd('\\', '/');
 
-        RecordManagedDirectory(defaultDir);
+        DirectorySettings ds = new DirectorySettingsService().Load(defaultDir);
+        LauncherProfile seeded = LauncherProfile.FromDirectorySettings(defaultDir, ds);
+        _settings.Current.Profiles.Add(seeded);
+        _settings.Current.ActiveProfileId = seeded.Id;
+        _settings.Current.WowDirectory = defaultDir;
+        _settings.Current.ProfilesMigrated = true;
+        _settings.Save();
+
         if (string.IsNullOrWhiteSpace(GameFolderBox.Text))
         {
             GameFolderBox.Text = defaultDir;
-
-            // GameFolderBox.Text's own TextChanged→ScheduleSettingsSave path no-ops while _loading
-            // is true (see ScheduleSettingsSave), which is exactly the state this only ever runs
-            // in (called from LoadGlobalSettingsIntoUi, itself only called from the constructor's
-            // _loading-guarded startup block) - so nothing else reloads _dirSettings for the newly-
-            // seeded directory the way a real directory switch normally would. Load it explicitly
-            // here so LoadDirectorySettingsIntoUi (which runs moments later in the same startup
-            // sequence) reflects this directory's own settings, not whatever was loaded at
-            // construction for the pre-seeding (possibly empty) WowDirectory.
             _dirSettings.Load(defaultDir);
         }
     }
@@ -2699,79 +2752,24 @@ public partial class MainWindow : Window
             ? null
             : _settings.Current.ClientProfiles.FirstOrDefault(p => p.Id == profileId);
 
-    /// <summary>
-    /// The most-recently-used OTHER managed directory that still exists on disk, or null if the
-    /// configured directory is unset/still there/has no surviving alternative - called once at
-    /// startup, before ManagedDirectories has had a chance to be pruned by RefreshManagedDirectoryItems,
-    /// so it re-checks Directory.Exists itself rather than assuming the list is already clean.
-    /// </summary>
-    private string? TryResolveFallbackDirectory()
+    private LauncherProfile? TryResolveFallbackProfile()
     {
-        string? configured = _settings.Current.WowDirectory;
+        LauncherProfile? active = ActiveProfile();
+        string? configured = active?.WowDirectory ?? _settings.Current.WowDirectory;
         if (string.IsNullOrWhiteSpace(configured) || Directory.Exists(configured))
         {
             return null;
         }
 
-        return _settings.Current.ManagedDirectories.FirstOrDefault(
-            d => !string.Equals(d, configured, StringComparison.OrdinalIgnoreCase) && Directory.Exists(d));
+        return _settings.Current.Profiles.FirstOrDefault(
+            p => p.Id != active?.Id && !string.IsNullOrWhiteSpace(p.WowDirectory) && Directory.Exists(p.WowDirectory));
     }
 
-    /// <summary>
-    /// Adds (or moves to the front of) the managed-directory quick-switch list — called whenever the
-    /// launcher confirms a real directory is in use (startup, a successful install/adopt, or the user
-    /// browsing/typing a different existing folder), so the dropdown builds itself up without needing
-    /// its own separate "add to list" step anywhere.
-    /// </summary>
-    private void RecordManagedDirectory(string dir)
+    private string GetProfileDisplayName(LauncherProfile profile)
     {
-        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-        {
-            return;
-        }
-
-        List<string> dirs = _settings.Current.ManagedDirectories;
-        dirs.RemoveAll(d => string.Equals(d, dir, StringComparison.OrdinalIgnoreCase));
-        dirs.Insert(0, dir);
-        _settings.Save();
-        RefreshManagedDirectoryItems();
-    }
-
-    /// <summary>Prunes any managed directory that no longer exists on disk (moved/deleted folder),
-    /// then repopulates <see cref="_managedDirectoryItems"/> and rebuilds the Profile list to match.</summary>
-    private void RefreshManagedDirectoryItems()
-    {
-        List<string> dirs = _settings.Current.ManagedDirectories;
-        int removed = dirs.RemoveAll(d => !Directory.Exists(d));
-        if (removed > 0)
-        {
-            _settings.Save();
-        }
-
-        _managedDirectoryItems.Clear();
-        foreach (string d in dirs)
-        {
-            _managedDirectoryItems.Add(d);
-        }
-
-        BuildProfileList();
-    }
-
-    /// <summary>
-    /// Resolves what a profile row should actually show: its own <see cref="DirectorySettings.Name"/>
-    /// if one was set, otherwise the directory path - except for the launcher's own root folder (the
-    /// directory a freshly-added profile defaults to, see OnAddProfile), which falls back to "Default"
-    /// instead of an unhelpful raw path. Reads the CURRENTLY ACTIVE directory's name straight out of
-    /// ProfileNameBox itself, not _dirSettings.Current.Name - that field only updates on the 700ms
-    /// debounced save tick (see ScheduleSettingsSave/PersistSettingsFromUiAsync), so reading it here
-    /// would show a stale name until the debounce fires or the app restarts. Every other directory's
-    /// name is read fresh off its own settings file, since only the active one has live UI to read from.
-    /// </summary>
-    private string GetProfileDisplayName(string dir)
-    {
-        string? name = string.Equals(dir, CurrentWowDir(), StringComparison.OrdinalIgnoreCase)
+        string? name = profile.Id == _settings.Current.ActiveProfileId
             ? ProfileNameBox.Text
-            : new DirectorySettingsService().Load(dir).Name;
+            : profile.Name;
 
         if (!string.IsNullOrWhiteSpace(name))
         {
@@ -2779,50 +2777,71 @@ public partial class MainWindow : Window
         }
 
         string baseDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
-        return string.Equals(dir, baseDir, StringComparison.OrdinalIgnoreCase) ? "Default" : dir;
+        if (string.IsNullOrWhiteSpace(profile.WowDirectory))
+        {
+            return "New Profile";
+        }
+
+        return string.Equals(profile.WowDirectory, baseDir, StringComparison.OrdinalIgnoreCase)
+            ? "Default"
+            : profile.WowDirectory;
     }
 
-    /// <summary>
-    /// Rebuilds the Home "Profiles" list (<see cref="ManagedDirectories"/>, one row per directory) -
-    /// clicking a row's directory text switches to it (same mechanism the old DirectorySwitchBox
-    /// selection used: setting GameFolderBox.Text fires the existing TextChanged → ScheduleSettingsSave
-    /// → PersistSettingsFromUiAsync wowDirChanged pipeline), a small delete button untracks it (not a
-    /// destructive file-system action - see OnRemoveProfile). The row matching CurrentWowDir() is
-    /// visually highlighted so it's clear which profile is active.
-    /// </summary>
+    private string GenerateDuplicateProfileName(string sourceDisplayName)
+    {
+        string baseName = GenerateDuplicateName().Replace(sourceDisplayName.Trim(), string.Empty)
+            .Trim();
+        if (string.IsNullOrEmpty(baseName))
+        {
+            baseName = "Profile";
+        }
+
+        var existingNames = new HashSet<string>(
+            _settings.Current.Profiles.Select(GetProfileDisplayName),
+            StringComparer.OrdinalIgnoreCase);
+
+        string candidate = $"{baseName} - Copy";
+        if (!existingNames.Contains(candidate))
+        {
+            return candidate;
+        }
+
+        for (int i = 1; ; i++)
+        {
+            candidate = $"{baseName} - Copy ({i})";
+            if (!existingNames.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+    }
+
     private void BuildProfileList()
     {
         ProfileListPanel.Children.Clear();
-        string current = CurrentWowDir();
+        string? activeId = ActiveProfile()?.Id;
 
-        if (_managedDirectoryItems.Count == 0)
+        if (_settings.Current.Profiles.Count == 0)
         {
             ProfileListPanel.Children.Add(new TextBlock
             {
-                Text = "No profiles yet — click Add Profile below to get started.",
+                Text = "No profiles yet — click Add Profile above to get started.",
                 Foreground = MutedBrush,
                 FontSize = BodyFontSize,
                 TextWrapping = TextWrapping.Wrap,
             });
         }
 
-        foreach (string dir in _managedDirectoryItems)
+        foreach (LauncherProfile profile in _settings.Current.Profiles)
         {
-            bool isActive = string.Equals(dir, current, StringComparison.OrdinalIgnoreCase);
+            bool isActive = profile.Id == activeId;
 
-            // Active row: full gold border+fill (the app's one consistent "selected" accent -
-            // checkbox fills, focus borders, the nav tab's selected label all use the same
-            // #E6C067) instead of the previous blue-border/gold-fill mismatch, with a thicker
-            // border so it actually reads as selected at a glance rather than blending into the
-            // inactive rows around it.
             var row = new Border
             {
                 BorderThickness = new Thickness(isActive ? 2 : 1),
                 BorderBrush = isActive
                     ? new SolidColorBrush(Color.FromRgb(0xE6, 0xC0, 0x67))
                     : new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x42)),
-                // Solid background even when inactive - a fully transparent row was unreadable
-                // against the faint background art showing through the card behind it.
                 Background = isActive
                     ? new SolidColorBrush(Color.FromArgb(0x48, 0xE6, 0xC0, 0x67))
                     : new SolidColorBrush(Color.FromRgb(0x23, 0x23, 0x29)),
@@ -2835,99 +2854,197 @@ public partial class MainWindow : Window
             var rowGrid = new Grid();
             rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            // Explicit Foreground/FontSize - a bare TextBlock has no app-wide default style to fall
-            // back on (App.xaml has no global TextBlock style, only named ones like BodyText), so
-            // this was rendering at WPF's own default (black, ~12px) and was nearly invisible
-            // against the dark card.
             var dirText = new TextBlock
             {
-                Text = GetProfileDisplayName(dir),
+                Text = GetProfileDisplayName(profile),
                 TextWrapping = TextWrapping.Wrap,
                 VerticalAlignment = VerticalAlignment.Center,
                 FontWeight = isActive ? FontWeights.Bold : FontWeights.Normal,
                 FontSize = 15,
                 Foreground = new SolidColorBrush(Color.FromRgb(0xED, 0xED, 0xED)),
-                ToolTip = dir,
+                ToolTip = string.IsNullOrWhiteSpace(profile.WowDirectory) ? "No directory set" : profile.WowDirectory,
             };
             Grid.SetColumn(dirText, 0);
             rowGrid.Children.Add(dirText);
 
-            // Same trash-icon/RemoveActionBrush treatment as the DLL "untrack" and Addon "Remove"
-            // row buttons, instead of the previous unstyled ghost button that didn't match the
-            // rest of the app's icon-button vocabulary.
+            var duplicateButton = new Button
+            {
+                Style = (Style)FindResource("IconButtonStyle"),
+                Content = "\uE8C8",
+                Background = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x42)),
+                Width = 28,
+                Height = 28,
+                Margin = new Thickness(0, 0, 6, 0),
+                ToolTip = "Duplicate this profile",
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            duplicateButton.Click += (_, e) =>
+            {
+                e.Handled = true;
+                OnDuplicateProfile(profile);
+            };
+            Grid.SetColumn(duplicateButton, 1);
+            rowGrid.Children.Add(duplicateButton);
+
             var deleteButton = new Button
             {
                 Style = (Style)FindResource("IconButtonStyle"),
-                Content = "",
+                Content = "\uE74D",
                 Background = (Brush)FindResource("RemoveActionBrush"),
                 Width = 28,
                 Height = 28,
-                ToolTip = "Remove this profile (untracks the directory only - files on disk are untouched)",
+                ToolTip = "Remove this profile (files on disk are untouched)",
                 VerticalAlignment = VerticalAlignment.Center,
             };
             deleteButton.Click += (_, e) =>
             {
-                e.Handled = true; // don't also trigger the row's own MouseLeftButtonUp switch-to below
-                OnRemoveProfile(dir);
+                e.Handled = true;
+                OnRemoveProfile(profile);
             };
-            Grid.SetColumn(deleteButton, 1);
+            Grid.SetColumn(deleteButton, 2);
             rowGrid.Children.Add(deleteButton);
 
             row.Child = rowGrid;
-            row.MouseLeftButtonUp += (_, _) => OnSelectProfile(dir);
+            row.MouseLeftButtonUp += (_, _) => OnSelectProfile(profile);
 
             ProfileListPanel.Children.Add(row);
         }
     }
 
-    /// <summary>Switches to a profile the same way the old DirectorySwitchBox selection did - setting
-    /// GameFolderBox.Text fires TextChanged → ScheduleSettingsSave → PersistSettingsFromUiAsync's
-    /// wowDirChanged branch, which reloads every directory-scoped tab.</summary>
-    private void OnSelectProfile(string dir)
+    private void OnSelectProfile(LauncherProfile profile)
     {
-        if (!_loading && !string.Equals(dir, GameFolderBox.Text.Trim(), StringComparison.OrdinalIgnoreCase))
+        if (_loading || profile.Id == _settings.Current.ActiveProfileId)
         {
-            GameFolderBox.Text = dir;
+            return;
         }
-    }
 
-    /// <summary>Untracks a profile from the list. Does not touch anything on disk - "Delete Game
-    /// Files" (Settings) is the destructive action for that. Falls back to another managed directory
-    /// if the removed one was active, same as the dead-directory fallback at startup.</summary>
-    private void OnRemoveProfile(string dir)
-    {
-        _settings.Current.ManagedDirectories.RemoveAll(d => string.Equals(d, dir, StringComparison.OrdinalIgnoreCase));
+        _settingsSaveTimer.Stop();
+        if (_settings.Current.Profiles.Any(p => p.Id == _settings.Current.ActiveProfileId))
+        {
+            CollectSettingsFromUi();
+            _settings.Save();
+        }
+
+        _settings.Current.ActiveProfileId = profile.Id;
+        _settings.Current.WowDirectory = string.IsNullOrWhiteSpace(profile.WowDirectory) ? null : profile.WowDirectory;
         _settings.Save();
 
-        bool wasActive = string.Equals(dir, CurrentWowDir(), StringComparison.OrdinalIgnoreCase);
-        RefreshManagedDirectoryItems(); // also rebuilds the list
+        string wowDir = Directory.Exists(profile.WowDirectory) ? profile.WowDirectory : string.Empty;
+        bool wowDirChanged = !string.Equals(wowDir, _lastAppliedWowDir, StringComparison.OrdinalIgnoreCase);
+
+        if (wowDirChanged)
+        {
+            ForceStopClientDownloadForDirectoryChange();
+            _dirSettings.Load(wowDir);
+            if (CharacterIndexService.RefreshIfChanged(wowDir, _dirSettings.Current) && !string.IsNullOrEmpty(wowDir))
+            {
+                _dirSettings.Save(wowDir);
+            }
+            _mpqMetadata.Load(wowDir);
+            _dllMetadata.Load(wowDir);
+            _addons.Load(wowDir);
+            StartAddonFolderWatcher(wowDir);
+            StartWtfFolderWatcher(wowDir);
+        }
+
+        profile.ApplyToDirectorySettings(_dirSettings.Current);
+
+        _loading = true;
+        GameFolderBox.Text = profile.WowDirectory;
+        LoadDirectorySettingsIntoUi();
+        _loading = false;
+
+        _lastAppliedWowDir = CurrentWowDir();
+        _lastAppliedRealmlist = _dirSettings.Current.Realmlist;
+        _lastAppliedClientUrl = CurrentClientUrl();
+        _lastAppliedConfigWtfEnabled = _dirSettings.Current.ConfigWtfRewriteEnabled;
+
+        if (wowDirChanged)
+        {
+            RefreshDllList();
+            RefreshDetectedDlls();
+            RefreshIgnoredDllList();
+            RefreshMpqList();
+            _ = RunRetroactiveMpqExtractionAsync();
+            RefreshAddonList();
+            UpdateGameFolderHint();
+        }
+
+        BuildProfileList();
+        _ = RefreshPlayButtonStateAsync();
+        ShowToast("Launcher", $"Switched to '{GetProfileDisplayName(profile)}'.", ToastSeverity.Success);
+    }
+
+    private void OnDuplicateProfile(LauncherProfile source)
+    {
+        if (source.Id == _settings.Current.ActiveProfileId)
+        {
+            _settingsSaveTimer.Stop();
+            CollectSettingsFromUi();
+            _settings.Save();
+        }
+
+        string newName = GenerateDuplicateProfileName(GetProfileDisplayName(source));
+        LauncherProfile copy = source.CloneWithNewId(newName);
+
+        int index = _settings.Current.Profiles.FindIndex(p => p.Id == source.Id);
+        if (index >= 0)
+        {
+            _settings.Current.Profiles.Insert(index + 1, copy);
+        }
+        else
+        {
+            _settings.Current.Profiles.Add(copy);
+        }
+
+        _settings.Save();
+        OnSelectProfile(copy);
+        ShowToast("Profiles", $"Duplicated profile as '{newName}'.", ToastSeverity.Success);
+    }
+
+    private void OnRemoveProfile(LauncherProfile profile)
+    {
+        bool wasActive = profile.Id == _settings.Current.ActiveProfileId;
+        _settings.Current.Profiles.RemoveAll(p => p.Id == profile.Id);
+        _settings.Save();
 
         if (wasActive)
         {
-            string? fallback = _settings.Current.ManagedDirectories.FirstOrDefault(Directory.Exists);
-            GameFolderBox.Text = fallback ?? string.Empty;
+            _settingsSaveTimer.Stop();
+            _settings.Current.ActiveProfileId = null;
+
+            LauncherProfile? fallback = _settings.Current.Profiles.FirstOrDefault(
+                p => !string.IsNullOrWhiteSpace(p.WowDirectory) && Directory.Exists(p.WowDirectory))
+                ?? _settings.Current.Profiles.FirstOrDefault();
+
+            if (fallback is not null)
+            {
+                OnSelectProfile(fallback);
+                return;
+            }
+
+            _settings.Current.WowDirectory = null;
+            _settings.Save();
+            GameFolderBox.Text = string.Empty;
         }
+
+        BuildProfileList();
     }
 
     private void OnAddProfile(object sender, RoutedEventArgs e)
     {
-        // Defaults to the launcher's own folder rather than leaving the field empty - a fresh
-        // profile still needs SOME directory to exist for DirectorySettingsService to key off of,
-        // and the user can immediately Browse elsewhere if this isn't where they want the client.
         string defaultDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
-        string dir = _settings.Current.ManagedDirectories.FirstOrDefault(
-            d => string.Equals(d, defaultDir, StringComparison.OrdinalIgnoreCase)) ?? defaultDir;
-
-        RecordManagedDirectory(dir);
-        GameFolderBox.Text = dir; // triggers the existing directory-switch pipeline if it's a real change
-        if (string.Equals(dir, CurrentWowDir(), StringComparison.OrdinalIgnoreCase))
+        var newProfile = new LauncherProfile
         {
-            // Already the active directory (re-adding a profile that's already selected) - the
-            // .Text setter above won't have fired TextChanged, so nothing else will refresh the UI.
-            BuildProfileList();
-        }
+            Id = Guid.NewGuid().ToString("N"),
+            WowDirectory = defaultDir,
+        };
 
+        _settings.Current.Profiles.Add(newProfile);
+        _settings.Save();
+        OnSelectProfile(newProfile);
         FlashHighlight(GameFolderBox);
     }
 
@@ -2940,6 +3057,7 @@ public partial class MainWindow : Window
         DirectorySettings s = _dirSettings.Current;
         ProfileNameBox.Text = s.Name ?? string.Empty;
         AutoLoginCheck.IsChecked = s.AutoLoginEnabled;
+        AutoEnterWorldCheck.IsChecked = s.AutoEnterWorldEnabled;
         AccountBox.Text = s.Account;
         RememberAccountNameCheck.IsChecked = s.RememberAccountNameInGame;
         SavePasswordCheck.IsChecked = s.SavePassword;
@@ -2949,6 +3067,7 @@ public partial class MainWindow : Window
         ConfigWtfCheck.IsChecked = s.ConfigWtfRewriteEnabled;
         RealmlistBox.Text = s.Realmlist;
         SetClientIdentifierCombo(s.ClientProfileId);
+        RefreshAutoEnterCharacterCombo();
 
         BuildPatchList();
 
@@ -2968,6 +3087,17 @@ public partial class MainWindow : Window
         ds.ClientProfileId = CurrentClientIdentifierId();
 
         ds.AutoLoginEnabled = AutoLoginCheck.IsChecked == true;
+        ds.AutoEnterWorldEnabled = AutoEnterWorldCheck.IsChecked == true;
+        if (AutoEnterCharacterCombo.SelectedItem is ComboBoxItem { Tag: IndexedCharacter selectedChar })
+        {
+            ds.AutoEnterCharacterName = selectedChar.CharacterName;
+            ds.AutoEnterRealmName = selectedChar.RealmName;
+        }
+        else
+        {
+            ds.AutoEnterCharacterName = null;
+            ds.AutoEnterRealmName = null;
+        }
         ds.Account = AccountBox.Text.Trim();
         ds.RememberAccountNameInGame = RememberAccountNameCheck.IsChecked == true;
         ds.SavePassword = SavePasswordCheck.IsChecked == true;
@@ -2992,6 +3122,12 @@ public partial class MainWindow : Window
             {
                 ds.PatchParameters[pc.Def.Id] = p.IsInteger ? Math.Round(pc.Slider.Value) : pc.Slider.Value;
             }
+        }
+
+        if (_settings.Current.Profiles.FirstOrDefault(p => p.Id == _settings.Current.ActiveProfileId) is { } activeProfile)
+        {
+            activeProfile.WowDirectory = s.WowDirectory ?? string.Empty;
+            activeProfile.CopySettingsFromDirectorySettings(ds);
         }
     }
 
@@ -3059,32 +3195,31 @@ public partial class MainWindow : Window
 
         if (wowDirChanged)
         {
-            // The directory-scoped fields just collected above (account/password/realmlist/tweaks)
-            // still belong to whichever directory was selected before this tick - the UI hasn't been
-            // reloaded for the new one yet, so there's nothing real to persist or apply against the
-            // new directory from this collection pass. Reload everything scoped to it fresh instead
-            // (this is also what actually fixes switching directories showing stale settings).
+            // Load installation-scoped state for the newly-pointed folder while preserving the
+            // active profile's own settings (name, account, realmlist, tweaks, etc.).
+            LauncherProfile? activeProfile = ActiveProfile();
             _dirSettings.Load(wowDir);
+            if (CharacterIndexService.RefreshIfChanged(wowDir, _dirSettings.Current) && !string.IsNullOrEmpty(wowDir))
+            {
+                _dirSettings.Save(wowDir);
+            }
+            activeProfile?.ApplyToDirectorySettings(_dirSettings.Current);
             _mpqMetadata.Load(wowDir);
             _dllMetadata.Load(wowDir);
-            // Guarded so the bound field assignments inside don't each schedule their own redundant
-            // settings-save tick (ScheduleSettingsSave no-ops while _loading is true) - harmless
-            // either way since a follow-up save would just re-persist the same values, but wasteful.
             _loading = true;
             LoadDirectorySettingsIntoUi();
             _loading = false;
-            RecordManagedDirectory(wowDir); // re-highlights the now-active row via RefreshManagedDirectoryItems
+            BuildProfileList();
 
             RefreshDllList();
             RefreshDetectedDlls();
             RefreshIgnoredDllList();
             RefreshMpqList();
             _ = RunRetroactiveMpqExtractionAsync();
-            // Addon tracking (.teronwow-addons.json) lives inside each WoW directory - Load(wowDir)
-            // has to run before RefreshAddonList can show anything real for the newly-selected one.
             _addons.Load(wowDir);
             RefreshAddonList();
             StartAddonFolderWatcher(wowDir);
+            StartWtfFolderWatcher(wowDir);
 
             ShowToast("Launcher", $"Switched to '{wowDir}'.", ToastSeverity.Success);
         }
@@ -3173,6 +3308,124 @@ public partial class MainWindow : Window
         {
             _log.Error("Failed to update Config.WTF.", ex);
             ShowToast("Launcher", $"Failed to update Config.WTF: {ex.Message}", ToastSeverity.Error);
+        }
+    }
+
+    private void StartWtfFolderWatcher(string wowDir)
+    {
+        _wtfFolderWatcher?.Dispose();
+        _wtfFolderWatcher = null;
+
+        if (string.IsNullOrWhiteSpace(wowDir))
+        {
+            return;
+        }
+
+        string accountRoot = Path.Combine(wowDir, "WTF", "Account");
+        if (!Directory.Exists(accountRoot))
+        {
+            return;
+        }
+
+        try
+        {
+            var watcher = new FileSystemWatcher(accountRoot)
+            {
+                NotifyFilter = NotifyFilters.DirectoryName,
+                IncludeSubdirectories = true,
+            };
+
+            watcher.Created += (_, _) => { _wtfFolderWatchTimer.Stop(); _wtfFolderWatchTimer.Start(); };
+            watcher.Deleted += (_, _) => { _wtfFolderWatchTimer.Stop(); _wtfFolderWatchTimer.Start(); };
+            watcher.Renamed += (_, _) => { _wtfFolderWatchTimer.Stop(); _wtfFolderWatchTimer.Start(); };
+            watcher.EnableRaisingEvents = true;
+
+            _wtfFolderWatcher = watcher;
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Could not watch {accountRoot} for character folder changes: {ex.Message}");
+        }
+    }
+
+    private void OnWtfFolderWatchTimerTick(object? sender, EventArgs e)
+    {
+        _wtfFolderWatchTimer.Stop();
+        RefreshWtfCharacterIndexIfChanged(CurrentWowDir());
+    }
+
+    private void RefreshWtfCharacterIndexIfChanged(string wowDir)
+    {
+        if (string.IsNullOrWhiteSpace(wowDir) || !Directory.Exists(wowDir))
+        {
+            return;
+        }
+
+        if (CharacterIndexService.RefreshIfChanged(wowDir, _dirSettings.Current))
+        {
+            _dirSettings.Save(wowDir);
+            RefreshAutoEnterCharacterCombo();
+        }
+    }
+
+    private void RefreshAutoEnterCharacterCombo()
+    {
+        bool wasLoading = _loading;
+        _loading = true;
+        try
+        {
+            AutoEnterCharacterCombo.Items.Clear();
+
+            var noneItem = new ComboBoxItem
+            {
+                Content = "None",
+                Tag = null,
+            };
+            AutoEnterCharacterCombo.Items.Add(noneItem);
+
+            string accountFilter = AccountBox.Text.Trim();
+            IEnumerable<IndexedCharacter> candidates = _dirSettings.Current.IndexedCharacters;
+            if (!string.IsNullOrEmpty(accountFilter))
+            {
+                candidates = candidates.Where(c =>
+                    string.Equals(c.AccountName, accountFilter, StringComparison.OrdinalIgnoreCase));
+            }
+
+            string? targetChar = _dirSettings.Current.AutoEnterCharacterName;
+            string? targetRealm = _dirSettings.Current.AutoEnterRealmName;
+            ComboBoxItem? matchItem = null;
+
+            foreach (IndexedCharacter ch in candidates)
+            {
+                var item = new ComboBoxItem
+                {
+                    Content = ch.DisplayName,
+                    Tag = ch,
+                };
+                AutoEnterCharacterCombo.Items.Add(item);
+
+                if (matchItem is null &&
+                    !string.IsNullOrEmpty(targetChar) &&
+                    string.Equals(ch.CharacterName, targetChar, StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrEmpty(targetRealm) || string.Equals(ch.RealmName, targetRealm, StringComparison.OrdinalIgnoreCase)))
+                {
+                    matchItem = item;
+                }
+            }
+
+            AutoEnterCharacterCombo.SelectedItem = matchItem ?? noneItem;
+        }
+        finally
+        {
+            _loading = wasLoading;
+        }
+    }
+
+    private void OnAutoEnterCharacterSelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_loading)
+        {
+            ScheduleSettingsSave();
         }
     }
 
@@ -3736,6 +3989,8 @@ public partial class MainWindow : Window
 
         if (!running)
         {
+            RefreshWtfCharacterIndexIfChanged(CurrentWowDir());
+
             if (_settings.Current.FocusOnGameClose)
             {
                 FocusLauncherWindow();
@@ -3957,11 +4212,21 @@ public partial class MainWindow : Window
             // and RefreshIgnoredDllList both depend on _dirSettings.Current.IgnoredDetectedDlls, which
             // otherwise would still reflect whichever directory was active before this install.
             _dirSettings.Load(targetDir);
+            if (CharacterIndexService.RefreshIfChanged(targetDir, _dirSettings.Current))
+            {
+                _dirSettings.Save(targetDir);
+            }
+            if (ActiveProfile() is { } activeProfile)
+            {
+                activeProfile.WowDirectory = targetDir;
+                activeProfile.ApplyToDirectorySettings(_dirSettings.Current);
+                _settings.Save();
+            }
             _mpqMetadata.Load(targetDir);
             _dllMetadata.Load(targetDir);
             LoadDirectorySettingsIntoUi();
             _loading = false;
-            RecordManagedDirectory(targetDir); // re-highlights the now-active row via RefreshManagedDirectoryItems
+            BuildProfileList();
             RefreshDllList();
             RefreshDetectedDlls();
             RefreshIgnoredDllList();
@@ -3970,6 +4235,7 @@ public partial class MainWindow : Window
             _addons.Load(targetDir);
             RefreshAddonList();
             StartAddonFolderWatcher(targetDir);
+            StartWtfFolderWatcher(targetDir);
 
             // Only needed for the adopt path - RunClientDownloadAsync (the download path, above)
             // already refreshes the Play button state itself on success, so calling it
@@ -4892,4 +5158,7 @@ public partial class MainWindow : Window
     {
 
     }
+
+    [GeneratedRegex(@"\s+-\s+Copy(?:\s+\(\d+\))?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase, "en-US")]
+    private static partial Regex GenerateDuplicateName();
 }

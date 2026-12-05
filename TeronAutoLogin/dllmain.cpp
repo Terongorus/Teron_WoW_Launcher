@@ -17,6 +17,8 @@ namespace
 
     std::string g_account;
     std::string g_password;
+    std::string g_characterName;
+    std::string g_realmName;
     std::string g_luaTickScript;
     WNDPROC g_originalWndProc = nullptr;
     HWND g_gameHwnd = nullptr;
@@ -33,6 +35,16 @@ namespace
         {
             SecureZeroMemory(g_password.data(), g_password.size());
             g_password.clear();
+        }
+        if (!g_characterName.empty())
+        {
+            SecureZeroMemory(g_characterName.data(), g_characterName.size());
+            g_characterName.clear();
+        }
+        if (!g_realmName.empty())
+        {
+            SecureZeroMemory(g_realmName.data(), g_realmName.size());
+            g_realmName.clear();
         }
         if (!g_luaTickScript.empty())
         {
@@ -100,20 +112,100 @@ namespace
         return out;
     }
 
-    void BuildLuaTickScript(bool rememberAccountName)
+    void BuildLuaTickScript(bool rememberAccountName, bool autoEnterWorld)
     {
         const std::string acct = EscapeLuaString(g_account);
         const std::string pass = EscapeLuaString(g_password);
+        const std::string charName = EscapeLuaString(g_characterName);
+        const std::string realmName = EscapeLuaString(g_realmName);
         const char* saveAcctChecked = rememberAccountName ? "1" : "0";
         const std::string setRemember =
             std::string("if AccountLoginSaveAccountName then AccountLoginSaveAccountName:SetChecked(") +
             saveAcctChecked + ") end\n";
+
+        const std::string setAutoEnterPending = (autoEnterWorld && !g_characterName.empty())
+            ? "    __TalAutoEnterPending = 1\n    __TalRealmSwitched = nil\n"
+            : "";
+
+        std::string charSelectBody =
+            "  __TalAway = 1\n"
+            "  __TalRetries = 0\n";
+
+        std::string realmListBranch;
+        if (autoEnterWorld && !g_characterName.empty())
+        {
+            if (!g_realmName.empty())
+            {
+                realmListBranch =
+                    "elseif RealmList and RealmList:IsVisible() and __TalAutoEnterPending then\n"
+                    "  if GetNumRealms and GetRealmInfo and ChangeRealm then\n"
+                    "    local switched = false\n"
+                    "    local nCats = GetRealmCategories and table.getn({ GetRealmCategories() }) or 1\n"
+                    "    if nCats < 1 then nCats = 1 end\n"
+                    "    for c = 1, nCats do\n"
+                    "      local nRealms = GetNumRealms(c) or 0\n"
+                    "      for i = 1, nRealms do\n"
+                    "        local rname = GetRealmInfo(c, i)\n"
+                    "        if rname == \"" + realmName + "\" then\n"
+                    "          __TalRealmSwitched = 1\n"
+                    "          ChangeRealm(c, i)\n"
+                    "          RealmList:Hide()\n"
+                    "          switched = true\n"
+                    "          break\n"
+                    "        end\n"
+                    "      end\n"
+                    "      if switched then break end\n"
+                    "    end\n"
+                    "    if not switched then\n"
+                    "      __TalAutoEnterPending = nil\n"
+                    "      RealmList:Hide()\n"
+                    "    end\n"
+                    "  end\n";
+
+                charSelectBody +=
+                    "  if __TalAutoEnterPending then\n"
+                    "    local curRealm = GetServerName and GetServerName() or \"\"\n"
+                    "    if curRealm ~= \"" + realmName + "\" then\n"
+                    "      if not __TalRealmSwitched and RequestRealmList then\n"
+                    "        __TalRealmSwitched = 1\n"
+                    "        RequestRealmList(1)\n"
+                    "      end\n"
+                    "    elseif GetNumCharacters and GetNumCharacters() > 0 and GetCharacterInfo and EnterWorld then\n"
+                    "      __TalAutoEnterPending = nil\n"
+                    "      for i = 1, GetNumCharacters() do\n"
+                    "        local cname = GetCharacterInfo(i)\n"
+                    "        if cname == \"" + charName + "\" then\n"
+                    "          if CharacterSelect_SelectCharacter then CharacterSelect_SelectCharacter(i) elseif SelectCharacter then SelectCharacter(i) end\n"
+                    "          EnterWorld()\n"
+                    "          break\n"
+                    "        end\n"
+                    "      end\n"
+                    "    end\n"
+                    "  end\n";
+            }
+            else
+            {
+                charSelectBody +=
+                    "  if __TalAutoEnterPending and GetNumCharacters and GetNumCharacters() > 0 and GetCharacterInfo and EnterWorld then\n"
+                    "    __TalAutoEnterPending = nil\n"
+                    "    for i = 1, GetNumCharacters() do\n"
+                    "      local cname = GetCharacterInfo(i)\n"
+                    "      if cname == \"" + charName + "\" then\n"
+                    "        if CharacterSelect_SelectCharacter then CharacterSelect_SelectCharacter(i) elseif SelectCharacter then SelectCharacter(i) end\n"
+                    "        EnterWorld()\n"
+                    "        break\n"
+                    "      end\n"
+                    "    end\n"
+                    "  end\n";
+            }
+        }
 
         g_luaTickScript =
             "if AccountLogin and AccountLogin:IsVisible() and DefaultServerLogin then\n"
             "  if not __TalInit then\n"
             "    __TalInit = 1\n"
             "    __TalRetries = 0\n"
+            + setAutoEnterPending +
             "    " + setRemember +
             "    if AccountLoginAccountEdit then AccountLoginAccountEdit:SetText(\"" + acct + "\") end\n"
             "    if AccountLoginPasswordEdit then AccountLoginPasswordEdit:SetText(\"" + pass + "\") end\n"
@@ -125,15 +217,16 @@ namespace
             "    if (not dlg or which == \"DISCONNECTED\") and (__TalRetries or 0) < 1 then\n"
             "      if dlg and which == \"DISCONNECTED\" then GlueDialog:Hide() end\n"
             "      __TalRetries = (__TalRetries or 0) + 1\n"
+            + setAutoEnterPending +
             "      " + setRemember +
             "      if AccountLoginAccountEdit then AccountLoginAccountEdit:SetText(\"" + acct + "\") end\n"
             "      if AccountLoginPasswordEdit then AccountLoginPasswordEdit:SetText(\"" + pass + "\") end\n"
             "      DefaultServerLogin(\"" + acct + "\", \"" + pass + "\")\n"
             "    end\n"
             "  end\n"
+            + realmListBranch +
             "elseif CharacterSelect and CharacterSelect:IsVisible() then\n"
-            "  __TalAway = 1\n"
-            "  __TalRetries = 0\n"
+            + charSelectBody +
             "elseif not AccountLogin then\n"
             "  __TalAway = 1\n"
             "  __TalRetries = 0\n"
@@ -275,6 +368,9 @@ namespace
         uint32_t acctLen = 0;
         uint32_t passLen = 0;
         uint8_t rememberFlag = 0;
+        uint8_t autoEnterFlag = 0;
+        uint32_t charLen = 0;
+        uint32_t realmLen = 0;
         bool ok = ReadExact(pipe, &acctLen, sizeof(acctLen)) && acctLen > 0 && acctLen <= 256;
         if (ok)
         {
@@ -294,6 +390,28 @@ namespace
         {
             ok = ReadExact(pipe, &rememberFlag, sizeof(rememberFlag));
         }
+        if (ok)
+        {
+            ok = ReadExact(pipe, &autoEnterFlag, sizeof(autoEnterFlag));
+        }
+        if (ok)
+        {
+            ok = ReadExact(pipe, &charLen, sizeof(charLen)) && charLen <= 256;
+        }
+        if (ok && charLen > 0)
+        {
+            g_characterName.resize(charLen);
+            ok = ReadExact(pipe, g_characterName.data(), charLen);
+        }
+        if (ok)
+        {
+            ok = ReadExact(pipe, &realmLen, sizeof(realmLen)) && realmLen <= 256;
+        }
+        if (ok && realmLen > 0)
+        {
+            g_realmName.resize(realmLen);
+            ok = ReadExact(pipe, g_realmName.data(), realmLen);
+        }
 
         if (!ok || !ValidateClientBuild5875())
         {
@@ -303,7 +421,7 @@ namespace
             return 0;
         }
 
-        BuildLuaTickScript(rememberFlag != 0);
+        BuildLuaTickScript(rememberFlag != 0, autoEnterFlag != 0);
         WriteLine(pipe, "HOOK_OK\n");
         CloseHandle(pipe);
 
